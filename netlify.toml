@@ -1,0 +1,17 @@
+# Netlify deployment config for Trip Splitter (Vite SPA)
+[build]
+  command = "npm run build"
+  publish = "dist"
+
+# SPA fallback: serve index.html for all client-side routes
+# (fixes refresh-404 and makes /join/:code invite links open directly)
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200
+
+# Long-cache hashed build assets
+[[headers]]
+  for = "/assets/*"
+  [headers.values]
+    Cache-Control = "public, max-age=31536000, immutable"

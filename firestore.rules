@@ -1,0 +1,152 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isRoomMember(roomId) {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/rooms/$(roomId)/members/$(request.auth.uid));
+    }
+
+    function isRoomAdmin(roomId) {
+      return isSignedIn()
+        && get(/databases/$(database)/documents/rooms/$(roomId)/members/$(request.auth.uid)).data.role == 'admin';
+    }
+
+    function roomExists(roomId) {
+      return exists(/databases/$(database)/documents/rooms/$(roomId));
+    }
+
+    // ---- Users ----
+    // Basic public profiles (displayName / photoURL) so members can see each other.
+    // Keep only public fields here — never store private data in this doc.
+    match /users/{uid} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && request.auth.uid == uid;
+      allow update: if isSignedIn() && request.auth.uid == uid
+        && !(request.resource.data.diff(resource.data).affectedKeys().hasAny(['uid']));
+      allow delete: if false;
+    }
+
+    // ---- Rooms ----
+    match /rooms/{roomId} {
+      // NOTE: inviteCode is a capability secret (long random token).
+      // `list` is open to signed-in users so join-by-code queries work.
+      // Single-doc `get` stays member-gated. For stronger secrecy, move
+      // join-by-code into a Cloud Function + App Check.
+      allow create: if isSignedIn()
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.memberIds.hasAll([request.auth.uid])
+        && request.resource.data.name is string
+        && request.resource.data.inviteCode is string;
+      allow get: if isRoomMember(roomId);
+      allow list: if isSignedIn();
+      allow update: if
+        // 1) Admin full edit (ownership immutable, memberIds must stay a list)
+        (isRoomAdmin(roomId)
+          && request.resource.data.createdBy == resource.data.createdBy
+          && request.resource.data.memberIds is list)
+        ||
+        // 2) Any member may bump updatedAt only (expense timestamps)
+        (isRoomMember(roomId)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['updatedAt']))
+        ||
+        // 3) Self-join: non-member adds ONLY themselves, nothing else changes
+        (isSignedIn()
+          && !isRoomMember(roomId)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberIds', 'updatedAt'])
+          && request.resource.data.memberIds.hasAll(resource.data.memberIds)
+          && request.resource.data.memberIds.hasAll([request.auth.uid])
+          && request.resource.data.memberIds.size() == resource.data.memberIds.size() + 1
+          && request.resource.data.createdBy == resource.data.createdBy
+          && resource.data.status != 'archived')
+        ||
+        // 4) Self-leave: member removes ONLY themselves
+        (isSignedIn()
+          && isRoomMember(roomId)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberIds', 'updatedAt'])
+          && resource.data.memberIds.hasAll(request.resource.data.memberIds)
+          && !(request.resource.data.memberIds.hasAny([request.auth.uid]))
+          && resource.data.memberIds.size() == request.resource.data.memberIds.size() + 1
+          && request.resource.data.createdBy == resource.data.createdBy);
+      allow delete: if false;
+
+      match /members/{memberId} {
+        allow read: if isRoomMember(roomId);
+        // Self-join OR room-creation bootstrap.
+        // - Existing room  -> new doc must be role 'member' (no self-promotion).
+        // - New room (doesn't exist yet, creation batch) -> allow first 'admin'.
+        allow create: if isSignedIn()
+          && memberId == request.auth.uid
+          && request.resource.data.uid == request.auth.uid
+          && request.resource.data.uid is string
+          && request.resource.data.displayName is string
+          && (
+            (!roomExists(roomId) && request.resource.data.role == 'admin')
+            || (roomExists(roomId) && request.resource.data.role == 'member')
+          );
+        // Admin can update/remove members; member can update own display fields (not role)
+        allow update: if isRoomAdmin(roomId)
+          || (isSignedIn() && memberId == request.auth.uid
+              && request.resource.data.role == resource.data.role
+              && request.resource.data.uid == resource.data.uid);
+        allow delete: if isRoomAdmin(roomId)
+          || (isSignedIn() && memberId == request.auth.uid);
+      }
+
+      match /expenses/{expenseId} {
+        allow read: if isRoomMember(roomId);
+        allow create: if isRoomMember(roomId)
+          && request.resource.data.roomId == roomId
+          && request.resource.data.createdBy == request.auth.uid
+          && request.resource.data.amountPaise is int
+          && request.resource.data.amountPaise > 0
+          && request.resource.data.amountPaise < 100000000000
+          && request.resource.data.paidBy is string
+          && request.resource.data.participants is list
+          && request.resource.data.participants.size() > 0;
+        allow update: if isRoomMember(roomId)
+          && request.resource.data.roomId == roomId
+          && request.resource.data.amountPaise is int
+          && request.resource.data.amountPaise > 0
+          // Only creator or admin may edit; frontend also enforces this
+          && (resource.data.createdBy == request.auth.uid || isRoomAdmin(roomId))
+          // Immutable ownership fields
+          && request.resource.data.createdBy == resource.data.createdBy
+          && request.resource.data.roomId == resource.data.roomId;
+        allow delete: if false; // use soft-delete via isDeleted flag + update rule above
+      }
+
+      match /settlements/{settlementId} {
+        allow read: if isRoomMember(roomId);
+        allow create: if isRoomMember(roomId)
+          && request.resource.data.roomId == roomId
+          && request.resource.data.amountPaise is int
+          && request.resource.data.amountPaise > 0
+          && request.resource.data.amountPaise < 100000000000
+          && request.resource.data.payerId is string
+          && request.resource.data.receiverId is string
+          && request.resource.data.payerId != request.resource.data.receiverId;
+        allow update: if isRoomAdmin(roomId);
+        allow delete: if isRoomAdmin(roomId);
+      }
+
+      match /activity/{activityId} {
+        allow read: if isRoomMember(roomId);
+        // Members can append logs as themselves. Non-members may ONLY write
+        // join/leave/create entries (needed because BatchedWrites evaluate
+        // membership against pre-batch state during room creation + self-join).
+        allow create: if isSignedIn()
+          && request.resource.data.actorId == request.auth.uid
+          && request.resource.data.roomId == roomId
+          && request.resource.data.message is string
+          && (isRoomMember(roomId)
+              || request.resource.data.type in ['room_created', 'member_joined', 'member_left']);
+        allow update, delete: if false;
+      }
+    }
+  }
+}
